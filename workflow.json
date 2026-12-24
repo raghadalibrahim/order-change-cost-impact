@@ -1,0 +1,128 @@
+{
+  "name": "Order Change Cost Impact",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": false,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none"
+  },
+  "nodes": [
+    {
+      "id": "9f413c25-6890-48ce-97ca-000000000001",
+      "name": "Start Change Review",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "9f413c25-6890-48ce-97ca-000000000002",
+      "name": "Change Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        230,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c={spreadsheetId:'',changeId:''};\nif(!/^[\\w-]{15,}$/.test(c.spreadsheetId)||!c.changeId.trim()) throw Error('Enter a spreadsheet ID and change ID.');\nconst ranges=[\"'Change Requests'!A:J\",\"'Purchasing Impact'!A:I\",\"'Production Impact'!A:I\"];\nreturn [{json:{changeId:c.changeId.trim().normalize('NFC'),url:'https://sheets.googleapis.com/v4/spreadsheets/'+c.spreadsheetId+'/values:batchGet?'+ranges.map(s=>'ranges='+encodeURIComponent(s)).join('&')+'&valueRenderOption=UNFORMATTED_VALUE'}}];"
+      }
+    },
+    {
+      "id": "9f413c25-6890-48ce-97ca-000000000003",
+      "name": "Read Department Records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        460,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "9f413c25-6890-48ce-97ca-000000000004",
+      "name": "Change Impact Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        690,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const {changeId}=$('Change Settings').first().json;\nconst response=$input.first().json;\nconst result=(state,message,details={})=>[{json:{changeId,state,message,...details}}];\nconst sources=response.body?.valueRanges;\nif(response.error||response.statusCode!==200||!Array.isArray(sources)||sources.length!==3) return result('source_unavailable','Could not read the request or department records.');\nconst sourceNames=['Change Requests','Purchasing Impact','Production Impact'];\nconst effects=['Change ID','Impact ID','Item','Action','Original Cost','Refund or Savings','Replacement and Fees','Currency','Evidence Reference'];\nconst schemas=[['Change ID','Order ID','Requested Change','Currency','Purchasing Status','Purchasing Count','Purchasing Reference','Production Status','Production Count','Production Reference'],effects,effects];\nconst clean=x=>String(x??'').trim().normalize('NFC');\nconst amount=s=>/^\\d{1,12}$/.test(s)?Number(s):NaN;\nconst parsed=[];\nfor(const [i,source] of sources.entries()){\n const rows=source?.values;\n const headers=Array.isArray(rows?.[0])?rows[0].map(clean):[];\n if(schemas[i].some(h=>headers.filter(x=>x===h).length!==1)) return result('schema_error','Missing or duplicate headers.',{tab:sourceNames[i],expected:schemas[i]});\n const points=schemas[i].map(h=>headers.indexOf(h));\n parsed.push(rows.slice(1).map((row,index)=>({tab:sourceNames[i],row:index+2,fields:points.map(k=>clean(row?.[k]))})).filter(x=>x.fields.some(Boolean)));\n}\nconst unassigned=parsed.flat().filter(r=>!r.fields[0]).map(({tab,row})=>({tab,row}));\nif(unassigned.length) return result('unassigned_rows','Fill in missing change IDs before calculating costs.',{rows:unassigned});\nconst [requests,purchase,production]=parsed.map(rows=>rows.filter(r=>r.fields[0]===changeId));\nif(requests.length!==1) return result('invalid_request','Expected one row for this change request.');\nconst [,orderId,request,currency,pStatus,pCount,pRef,fStatus,fCount,fRef]=requests[0].fields;\nif(!orderId||!request||!/^[A-Z]{3}$/.test(currency)) return result('invalid_request','Invalid order ID, change description or currency.');\nconst evidence=[];\nconst issues=[];\nfunction issue(code,tab,row,message){issues.push({code,tab,row,message});}\nfor(const [area,status,count,ref,rows,actions] of [\n [1,pStatus,pCount,pRef,purchase,['Cancel','Return','Replace','Keep']],\n [2,fStatus,fCount,fRef,production,['Rework','Stop Work','Replace','Keep']],\n]){\n const expected=amount(count);\n if(status!=='Confirmed'||!ref||!Number.isInteger(expected)||expected!==rows.length) issue('department_unconfirmed',sourceNames[area],null,'Confirm the department, reference and matching row count. Confirm zero if there is no impact.');\n for(const r of rows){\n  const [,effectId,item,action,beforeRaw,recoverRaw,newRaw,ccy,proof]=r.fields;\n  const before=amount(beforeRaw),recoverable=amount(recoverRaw),newCost=amount(newRaw);\n  if(!effectId||!item||!actions.includes(action)||!proof||ccy!==currency||![before,recoverable,newCost].every(Number.isFinite)||recoverable>before||(action==='Keep'&&(recoverable!==0||newCost!==0))){\n   issue('invalid_effect',r.tab,r.row,'Check action, currency, amounts and evidence. Refunds or savings cannot exceed original cost.');continue;\n  }\n  evidence.push({effectId,item,action,beforeMinor:before,recoverableMinor:recoverable,remainingOriginalMinor:before-recoverable,newCostMinor:newCost,incrementalMinor:newCost-recoverable,proof,tab:r.tab,row:r.row});\n }\n}\nconst counts=new Map();\nfor(const r of [...purchase,...production]) if(r.fields[1])counts.set(r.fields[1],(counts.get(r.fields[1])??0)+1);\nfor(const r of [...purchase,...production]) if(counts.get(r.fields[1])>1)issue('duplicate_effect',r.tab,r.row,'Duplicate impact ID within or across departments.');\nconst base={orderId,request,currency,departmentRefs:{purchase:pRef,production:fRef}};\nif(issues.length) return result('needs_review','Incomplete or conflicting records prevent calculation.',{...base,issues});\nconst total=prop=>evidence.reduce((sum,x)=>sum+BigInt(x[prop]),0n);\nconst totals=Object.fromEntries(['beforeMinor','recoverableMinor','remainingOriginalMinor','newCostMinor','incrementalMinor'].map(k=>[k,total(k)]));\nif(Object.values(totals).some(v=>v>BigInt(Number.MAX_SAFE_INTEGER)||v< -BigInt(Number.MAX_SAFE_INTEGER))) return result('amount_overflow','Amounts exceed the safe integer range.');\nreturn result('ready_for_decision','Review the cost impact from both departments before approving the change.',{...base,effects:evidence,totals:Object.fromEntries(Object.entries(totals).map(([k,v])=>[k,Number(v)]))});"
+      }
+    },
+    {
+      "id": "9f413c25-6890-48ce-97ca-000000000005",
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -520
+      ],
+      "parameters": {
+        "width": 1120,
+        "height": 465,
+        "content": "## Order Change Cost Impact\n1. Create Change Requests, Purchasing Impact and Production Impact tabs using the README headers. Match rows by Change ID.\n2. Confirm both departments with counts and references, including zero counts. Use unique impact IDs across departments.\n3. Enter amounts in minor units of one currency. Incremental cost equals replacement costs and fees minus refunds and savings.\n4. Connect Google Sheets and set spreadsheetId and changeId in Change Settings. Run manually and verify evidence before approval."
+      }
+    }
+  ],
+  "connections": {
+    "Start Change Review": {
+      "main": [
+        [
+          {
+            "node": "Change Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Change Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Department Records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Department Records": {
+      "main": [
+        [
+          {
+            "node": "Change Impact Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
